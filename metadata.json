@@ -1,0 +1,6 @@
+{
+  "name": "Czech Invoice Generator",
+  "description": "Professional invoice generator for Czech freelancers (OSVČ) who are VAT (DPH) payers, featuring automatic tax calculation, print-ready A4 styling, and bank QR code generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
