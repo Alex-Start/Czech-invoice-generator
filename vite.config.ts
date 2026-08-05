@@ -6,7 +6,6 @@ import {defineConfig} from 'vite';
 export default defineConfig(() => {
   return {
     plugins: [react(), tailwindcss()],
-    base: '/Czech-invoice-generator/', // ADD THIS LINE (use your exact repo name)
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

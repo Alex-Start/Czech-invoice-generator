@@ -65,6 +65,18 @@ export interface SavedFaktura {
   totalAmount: number;
 }
 
+export interface BankAccountInfo {
+  id: string;
+  cisloUctu: string;
+  iban: string;
+  swift: string;
+  bankPrefix?: string;
+  bankNumber?: string;
+  selectedBankCode?: string;
+  label?: string;
+  mena?: string;
+}
+
 export interface Contact {
   id: string;
   type: 'dodavatel' | 'odberatel';
@@ -74,5 +86,18 @@ export interface Contact {
   ico: string;
   dic: string;
   registrace?: string;
+  bankAccounts?: BankAccountInfo[];
+  showVat?: boolean;
+  poznamka?: string;
+  defaultPolozky?: Polozka[];
+}
+
+export interface ConfirmModalState {
+  isOpen: boolean;
+  title: string;
+  message: string;
+  confirmLabel?: string;
+  confirmVariant?: 'danger' | 'warning' | 'primary';
+  onConfirm: () => void;
 }
 

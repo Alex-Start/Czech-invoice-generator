@@ -23,10 +23,11 @@ import {
   ArrowLeft,
   ExternalLink,
   Bookmark,
-  Percent
+  Percent,
+  AlertTriangle
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Faktura, Polozka, Dodavatel, Odberatel, SavedFaktura, Contact } from './types';
+import { Faktura, Polozka, Dodavatel, Odberatel, SavedFaktura, Contact, BankAccountInfo, ConfirmModalState } from './types';
 import { 
   CZECH_BANKS, 
   calculateCzechIban, 
@@ -37,6 +38,9 @@ import {
 import { getDefaultInvoice } from './utils/defaultData';
 
 export default function App() {
+  // Confirmation modal dialog state
+  const [confirmModal, setConfirmModal] = useState<ConfirmModalState | null>(null);
+
   // Initialize state with default data or localstorage
   const [faktura, setFaktura] = useState<Faktura>(() => {
     const stored = localStorage.getItem('faktura_default_profile');
@@ -47,7 +51,10 @@ export default function App() {
         return {
           ...defaultData,
           dodavatel: { ...defaultData.dodavatel, ...parsed.dodavatel },
-          payment: { ...defaultData.payment, ...parsed.payment }
+          payment: { ...defaultData.payment, ...parsed.payment },
+          polozky: (parsed.defaultPolozky && parsed.defaultPolozky.length > 0) ? parsed.defaultPolozky : defaultData.polozky,
+          showVat: parsed.showVat !== undefined ? parsed.showVat : defaultData.showVat,
+          poznamka: parsed.poznamka !== undefined ? parsed.poznamka : defaultData.poznamka
         };
       } catch (e) {
         console.error('Failed to parse stored profile:', e);
@@ -72,6 +79,7 @@ export default function App() {
   const [bankPrefix, setBankPrefix] = useState('');
   const [bankNumber, setBankNumber] = useState('1234567890');
   const [selectedBankCode, setSelectedBankCode] = useState('2010');
+  const [bankAccountLabelInput, setBankAccountLabelInput] = useState('');
 
   // Signature Canvas Ref
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -122,19 +130,44 @@ export default function App() {
     }
     
     const contactId = data.ico ? `ico-${data.ico}` : `id-${Date.now()}`;
-    const newContact: Contact = {
-      id: contactId,
-      type,
-      jmeno: data.jmeno,
-      ulice: data.ulice || '',
-      mesto: data.mesto || '',
-      ico: data.ico || '',
-      dic: data.dic || '',
-      registrace: type === 'dodavatel' ? data.registrace || '' : undefined,
-    };
 
     setContacts(prev => {
-      // Avoid duplication of the same contact ID (like same ICO) or identical name
+      const existing = prev.find(c => c.id === contactId || (c.jmeno.toLowerCase().trim() === data.jmeno.toLowerCase().trim() && c.type === type));
+      let existingBankAccounts = existing?.bankAccounts || [];
+
+      if (type === 'dodavatel' && faktura.payment.cisloUctu && faktura.payment.cisloUctu.trim()) {
+        const matchedBank = CZECH_BANKS.find(b => b.code === selectedBankCode);
+        const currentBankInfo: BankAccountInfo = {
+          id: `bank-${Date.now()}`,
+          cisloUctu: faktura.payment.cisloUctu,
+          iban: faktura.payment.iban,
+          swift: faktura.payment.swift,
+          bankPrefix,
+          bankNumber,
+          selectedBankCode,
+          label: matchedBank ? matchedBank.name : `Účet ${faktura.payment.cisloUctu}`,
+          mena: faktura.payment.mena
+        };
+        if (!existingBankAccounts.some(b => b.cisloUctu === currentBankInfo.cisloUctu)) {
+          existingBankAccounts = [...existingBankAccounts, currentBankInfo];
+        }
+      }
+
+      const newContact: Contact = {
+        id: existing?.id || contactId,
+        type,
+        jmeno: data.jmeno,
+        ulice: data.ulice || '',
+        mesto: data.mesto || '',
+        ico: data.ico || '',
+        dic: data.dic || '',
+        registrace: type === 'dodavatel' ? data.registrace || '' : undefined,
+        bankAccounts: existingBankAccounts.length > 0 ? existingBankAccounts : undefined,
+        showVat: type === 'dodavatel' ? (faktura.showVat !== false) : existing?.showVat,
+        poznamka: type === 'dodavatel' ? (faktura.poznamka || existing?.poznamka) : existing?.poznamka,
+        defaultPolozky: type === 'dodavatel' ? (faktura.polozky || existing?.defaultPolozky) : existing?.defaultPolozky
+      };
+
       const filtered = prev.filter(c => c.id !== newContact.id && !(c.jmeno.toLowerCase() === newContact.jmeno.toLowerCase() && c.type === type));
       const updated = [newContact, ...filtered];
       localStorage.setItem('faktura_contacts_list', JSON.stringify(updated));
@@ -221,64 +254,156 @@ export default function App() {
   // Delete invoice permanently from history db
   const handleDeleteInvoice = (id: string, cislo: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (window.confirm(`Opravdu si přejete smazat z historie fakturu č. ${cislo}?`)) {
-      setHistoryInvoices(prev => {
-        const updated = prev.filter(item => item.id !== id);
-        localStorage.setItem('faktura_history_list', JSON.stringify(updated));
-        return updated;
-      });
-      if (editingInvoiceId === id) {
-        setEditingInvoiceId(null);
+    setConfirmModal({
+      isOpen: true,
+      title: 'Smazat fakturu z historie',
+      message: `Opravdu si přejete trvale smazat z historie fakturu č. ${cislo}?`,
+      confirmLabel: 'Smazat fakturu',
+      confirmVariant: 'danger',
+      onConfirm: () => {
+        setHistoryInvoices(prev => {
+          const updated = prev.filter(item => item.id !== id);
+          localStorage.setItem('faktura_history_list', JSON.stringify(updated));
+          return updated;
+        });
+        if (editingInvoiceId === id) {
+          setEditingInvoiceId(null);
+        }
+        setAlertMsg({ type: 'success', text: `Faktura č. ${cislo} byla smazána z historie.` });
       }
-      setAlertMsg({ type: 'success', text: `Faktura č. ${cislo} byla smazána z historie.` });
-    }
+    });
   };
 
-  // Create a clean invoice skeleton for creating a new document
+  // Create a clean invoice skeleton for creating a new document (restoring entrepreneur profile defaults)
   const handleCreateNewClick = () => {
     setEditingInvoiceId(null);
     const defaultData = getDefaultInvoice();
     const stored = localStorage.getItem('faktura_default_profile');
-    
     const newInvoiceNumber = '2026' + String(Date.now()).slice(-4);
     
+    let baseDodavatel = defaultData.dodavatel;
+    let basePayment = defaultData.payment;
+    let basePolozky = defaultData.polozky;
+    let baseShowVat = defaultData.showVat !== false;
+    let basePoznamka = defaultData.poznamka || '';
+
     if (stored) {
       try {
         const parsed = JSON.parse(stored);
-        setFaktura({
-          ...defaultData,
-          cisloFaktury: newInvoiceNumber,
-          dodavatel: { ...defaultData.dodavatel, ...parsed.dodavatel },
-          payment: { ...defaultData.payment, ...parsed.payment, variabilniSymbol: newInvoiceNumber },
-          terminy: {
-            datumVystaveni: new Date().toISOString().split('T')[0],
-            datumZdanitelnehoPlneni: new Date().toISOString().split('T')[0],
-            datumSplatnosti: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-          },
-          polozky: [
-            { id: '1', popis: 'Služby / Práce', pocet: 1, jednotka: 'hod', cenaZaJednotku: 1200, sazbaDph: 21 }
-          ]
-        });
+        if (parsed.dodavatel) baseDodavatel = { ...baseDodavatel, ...parsed.dodavatel };
+        if (parsed.payment) basePayment = { ...basePayment, ...parsed.payment };
+        if (parsed.defaultPolozky && parsed.defaultPolozky.length > 0) basePolozky = parsed.defaultPolozky;
+        if (parsed.showVat !== undefined) baseShowVat = parsed.showVat;
+        if (parsed.poznamka !== undefined) basePoznamka = parsed.poznamka;
       } catch (err) {
         console.error(err);
       }
     } else {
-      setFaktura({
-        ...defaultData,
-        cisloFaktury: newInvoiceNumber,
-        payment: { ...defaultData.payment, variabilniSymbol: newInvoiceNumber },
-        terminy: {
-          datumVystaveni: new Date().toISOString().split('T')[0],
-          datumZdanitelnehoPlneni: new Date().toISOString().split('T')[0],
-          datumSplatnosti: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-        },
-        polozky: [
-          { id: '1', popis: 'Služby / Práce', pocet: 1, jednotka: 'hod', cenaZaJednotku: 1200, sazbaDph: 21 }
-        ]
-      });
+      // Fallback to saved supplier from contacts list if default profile is not set yet
+      const storedContactsJson = localStorage.getItem('faktura_contacts_list');
+      if (storedContactsJson) {
+        try {
+          const contactsList: Contact[] = JSON.parse(storedContactsJson);
+          const firstDodavatel = contactsList.find(c => c.type === 'dodavatel');
+          if (firstDodavatel) {
+            baseDodavatel = {
+              jmeno: firstDodavatel.jmeno,
+              ulice: firstDodavatel.ulice || '',
+              mesto: firstDodavatel.mesto || '',
+              ico: firstDodavatel.ico || '',
+              dic: firstDodavatel.dic || '',
+              registrace: firstDodavatel.registrace || ''
+            };
+            if (firstDodavatel.bankAccounts && firstDodavatel.bankAccounts.length > 0) {
+              const mainBank = firstDodavatel.bankAccounts[0];
+              basePayment = {
+                ...basePayment,
+                cisloUctu: mainBank.cisloUctu,
+                iban: mainBank.iban,
+                swift: mainBank.swift,
+                mena: mainBank.mena || 'CZK'
+              };
+            }
+            if (firstDodavatel.defaultPolozky && firstDodavatel.defaultPolozky.length > 0) {
+              basePolozky = firstDodavatel.defaultPolozky;
+            }
+            if (firstDodavatel.showVat !== undefined) {
+              baseShowVat = firstDodavatel.showVat;
+            }
+            if (firstDodavatel.poznamka !== undefined) {
+              basePoznamka = firstDodavatel.poznamka;
+            }
+          }
+        } catch (e) {
+          console.error(e);
+        }
+      }
     }
+
+    setFaktura({
+      ...defaultData,
+      cisloFaktury: newInvoiceNumber,
+      dodavatel: baseDodavatel,
+      payment: { ...basePayment, variabilniSymbol: newInvoiceNumber },
+      terminy: {
+        datumVystaveni: new Date().toISOString().split('T')[0],
+        datumZdanitelnehoPlneni: new Date().toISOString().split('T')[0],
+        datumSplatnosti: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
+      },
+      polozky: basePolozky,
+      showVat: baseShowVat,
+      poznamka: basePoznamka
+    });
     setCurrentScreen('editor');
   };
+
+  // Auto-sync entrepreneur profile defaults (items, DPH mode, notes) into local storage
+  useEffect(() => {
+    if (!faktura.dodavatel.jmeno || !faktura.dodavatel.jmeno.trim()) return;
+
+    const timer = setTimeout(() => {
+      const profileToStore = {
+        dodavatel: faktura.dodavatel,
+        payment: faktura.payment,
+        defaultPolozky: faktura.polozky,
+        showVat: faktura.showVat !== false,
+        poznamka: faktura.poznamka
+      };
+      localStorage.setItem('faktura_default_profile', JSON.stringify(profileToStore));
+
+      setContacts(prev => {
+        const existingIndex = prev.findIndex(c => 
+          c.type === 'dodavatel' && (
+            (c.ico && faktura.dodavatel.ico && c.ico === faktura.dodavatel.ico) ||
+            (c.jmeno.toLowerCase().trim() === faktura.dodavatel.jmeno.toLowerCase().trim())
+          )
+        );
+
+        if (existingIndex < 0) return prev;
+
+        const existingContact = prev[existingIndex];
+        const updatedContact: Contact = {
+          ...existingContact,
+          jmeno: faktura.dodavatel.jmeno,
+          ulice: faktura.dodavatel.ulice || existingContact.ulice,
+          mesto: faktura.dodavatel.mesto || existingContact.mesto,
+          ico: faktura.dodavatel.ico || existingContact.ico,
+          dic: faktura.dodavatel.dic || existingContact.dic,
+          registrace: faktura.dodavatel.registrace || existingContact.registrace,
+          showVat: faktura.showVat !== false,
+          poznamka: faktura.poznamka,
+          defaultPolozky: faktura.polozky
+        };
+
+        const updated = [...prev];
+        updated[existingIndex] = updatedContact;
+        localStorage.setItem('faktura_contacts_list', JSON.stringify(updated));
+        return updated;
+      });
+    }, 400);
+
+    return () => clearTimeout(timer);
+  }, [faktura.dodavatel, faktura.payment, faktura.polozky, faktura.showVat, faktura.poznamka]);
 
   // Auto-clear alert
   useEffect(() => {
@@ -413,6 +538,246 @@ export default function App() {
         swift: updatedSwift
       }
     }));
+  };
+
+  // Apply a BankAccountInfo object to form state
+  const applyBankAccountToForm = (bank: BankAccountInfo) => {
+    if (bank.bankPrefix !== undefined && bank.bankNumber !== undefined && bank.selectedBankCode !== undefined && bank.bankNumber) {
+      setBankPrefix(bank.bankPrefix || '');
+      setBankNumber(bank.bankNumber || '');
+      setSelectedBankCode(bank.selectedBankCode || '2010');
+    } else {
+      // Try parsing cisloUctu e.g. "123-4567890/2010" or "1234567890/2010"
+      const parts = (bank.cisloUctu || '').split('/');
+      if (parts.length === 2) {
+        const bankCode = parts[1].trim();
+        const numParts = parts[0].split('-');
+        if (numParts.length === 2) {
+          setBankPrefix(numParts[0].trim());
+          setBankNumber(numParts[1].trim());
+        } else {
+          setBankPrefix('');
+          setBankNumber(parts[0].trim());
+        }
+        setSelectedBankCode(bankCode);
+      }
+    }
+
+    setFaktura(prev => ({
+      ...prev,
+      payment: {
+        ...prev.payment,
+        cisloUctu: bank.cisloUctu,
+        iban: bank.iban,
+        swift: bank.swift,
+        mena: bank.mena || prev.payment.mena
+      }
+    }));
+  };
+
+  // Save current bank information in step 3 to active entrepreneur
+  const saveBankAccountToEntrepreneur = (accountLabel?: string) => {
+    const currentDodavatel = faktura.dodavatel;
+    if (!currentDodavatel.jmeno || !currentDodavatel.jmeno.trim()) {
+      setAlertMsg({ type: 'error', text: 'Nejprve vyplňte název dodavatele v 1. kroku.' });
+      return;
+    }
+
+    if (!faktura.payment.cisloUctu || !faktura.payment.cisloUctu.trim()) {
+      setAlertMsg({ type: 'error', text: 'Zadejte číslo bankovního účtu k uložení.' });
+      return;
+    }
+
+    const matchedBank = CZECH_BANKS.find(b => b.code === selectedBankCode);
+
+    const newBankInfo: BankAccountInfo = {
+      id: `bank-${Date.now()}`,
+      cisloUctu: faktura.payment.cisloUctu,
+      iban: faktura.payment.iban,
+      swift: faktura.payment.swift,
+      bankPrefix,
+      bankNumber,
+      selectedBankCode,
+      label: accountLabel && accountLabel.trim() ? accountLabel.trim() : (matchedBank ? `${matchedBank.name}` : `Účet ${faktura.payment.cisloUctu}`),
+      mena: faktura.payment.mena
+    };
+
+    setContacts(prev => {
+      // Find matching contact for current dodavatel
+      const contactIndex = prev.findIndex(c => 
+        c.type === 'dodavatel' && (
+          (c.ico && currentDodavatel.ico && c.ico === currentDodavatel.ico) ||
+          (c.jmeno.toLowerCase().trim() === currentDodavatel.jmeno.toLowerCase().trim())
+        )
+      );
+
+      let updated: Contact[];
+      if (contactIndex >= 0) {
+        const existingContact = prev[contactIndex];
+        const existingAccounts = existingContact.bankAccounts || [];
+        
+        // Prevent exact duplicates by cisloUctu
+        const isDup = existingAccounts.some(b => b.cisloUctu === newBankInfo.cisloUctu);
+        const updatedAccounts = isDup 
+          ? existingAccounts.map(b => (b.cisloUctu === newBankInfo.cisloUctu ? { ...b, ...newBankInfo, id: b.id } : b))
+          : [...existingAccounts, newBankInfo];
+
+        const updatedContact: Contact = {
+          ...existingContact,
+          jmeno: currentDodavatel.jmeno,
+          ulice: currentDodavatel.ulice || existingContact.ulice,
+          mesto: currentDodavatel.mesto || existingContact.mesto,
+          ico: currentDodavatel.ico || existingContact.ico,
+          dic: currentDodavatel.dic || existingContact.dic,
+          registrace: currentDodavatel.registrace || existingContact.registrace,
+          bankAccounts: updatedAccounts,
+          showVat: faktura.showVat !== false,
+          poznamka: faktura.poznamka,
+          defaultPolozky: faktura.polozky
+        };
+        updated = [...prev];
+        updated[contactIndex] = updatedContact;
+      } else {
+        // Create new contact with this bank account
+        const contactId = currentDodavatel.ico ? `ico-${currentDodavatel.ico}` : `id-${Date.now()}`;
+        const newContact: Contact = {
+          id: contactId,
+          type: 'dodavatel',
+          jmeno: currentDodavatel.jmeno,
+          ulice: currentDodavatel.ulice || '',
+          mesto: currentDodavatel.mesto || '',
+          ico: currentDodavatel.ico || '',
+          dic: currentDodavatel.dic || '',
+          registrace: currentDodavatel.registrace || '',
+          bankAccounts: [newBankInfo],
+          showVat: faktura.showVat !== false,
+          poznamka: faktura.poznamka,
+          defaultPolozky: faktura.polozky
+        };
+        updated = [newContact, ...prev];
+      }
+
+      localStorage.setItem('faktura_contacts_list', JSON.stringify(updated));
+      return updated;
+    });
+
+    setBankAccountLabelInput('');
+    setAlertMsg({ 
+      type: 'success', 
+      text: `Bankovní účet (${faktura.payment.cisloUctu}) byl uložen k dodavateli "${currentDodavatel.jmeno}".` 
+    });
+  };
+
+  // Apply a selected entrepreneur contact into form state (including Step 4 defaults)
+  const applyDodavatelContact = (c: Contact, specificBank?: BankAccountInfo) => {
+    setFaktura(prev => ({
+      ...prev,
+      dodavatel: {
+        jmeno: c.jmeno,
+        ulice: c.ulice,
+        mesto: c.mesto,
+        ico: c.ico,
+        dic: c.dic,
+        registrace: c.registrace || prev.dodavatel.registrace
+      },
+      showVat: c.showVat !== undefined ? c.showVat : prev.showVat,
+      poznamka: c.poznamka !== undefined ? c.poznamka : prev.poznamka,
+      polozky: (c.defaultPolozky && c.defaultPolozky.length > 0) ? c.defaultPolozky : prev.polozky
+    }));
+
+    const bankToApply = specificBank || (c.bankAccounts && c.bankAccounts.length > 0 ? c.bankAccounts[0] : undefined);
+    if (bankToApply) {
+      applyBankAccountToForm(bankToApply);
+    }
+
+    const vatText = c.showVat === false ? 'Neplátce DPH' : 'Plátce DPH';
+    const itemsCount = c.defaultPolozky ? c.defaultPolozky.length : 0;
+    const itemsText = itemsCount > 0 ? `${itemsCount} ${itemsCount === 1 ? 'položka' : itemsCount < 5 ? 'položky' : 'položek'}` : 'položky';
+    const bankText = bankToApply ? `, účet ${bankToApply.cisloUctu}` : '';
+
+    setAlertMsg({ 
+      type: 'success', 
+      text: `Načten dodavatel "${c.jmeno}" (${vatText}, ${itemsText}${bankText}). Údaje pro 4. krok byly automaticky doplněny.` 
+    });
+  };
+
+  // Save current step 4 field values (DPH mode, items, notes) to active entrepreneur contact
+  const saveStep4ToEntrepreneur = () => {
+    const currentDodavatel = faktura.dodavatel;
+    if (!currentDodavatel.jmeno || !currentDodavatel.jmeno.trim()) {
+      setAlertMsg({ type: 'error', text: 'Nejprve vyplňte název dodavatele v 1. kroku.' });
+      return;
+    }
+
+    setContacts(prev => {
+      const contactIndex = prev.findIndex(c => 
+        c.type === 'dodavatel' && (
+          (c.ico && currentDodavatel.ico && c.ico === currentDodavatel.ico) ||
+          (c.jmeno.toLowerCase().trim() === currentDodavatel.jmeno.toLowerCase().trim())
+        )
+      );
+
+      let updated: Contact[];
+      if (contactIndex >= 0) {
+        const existingContact = prev[contactIndex];
+        const updatedContact: Contact = {
+          ...existingContact,
+          jmeno: currentDodavatel.jmeno,
+          ulice: currentDodavatel.ulice || existingContact.ulice,
+          mesto: currentDodavatel.mesto || existingContact.mesto,
+          ico: currentDodavatel.ico || existingContact.ico,
+          dic: currentDodavatel.dic || existingContact.dic,
+          registrace: currentDodavatel.registrace || existingContact.registrace,
+          showVat: faktura.showVat !== false,
+          poznamka: faktura.poznamka,
+          defaultPolozky: faktura.polozky
+        };
+        updated = [...prev];
+        updated[contactIndex] = updatedContact;
+      } else {
+        const contactId = currentDodavatel.ico ? `ico-${currentDodavatel.ico}` : `id-${Date.now()}`;
+        const newContact: Contact = {
+          id: contactId,
+          type: 'dodavatel',
+          jmeno: currentDodavatel.jmeno,
+          ulice: currentDodavatel.ulice || '',
+          mesto: currentDodavatel.mesto || '',
+          ico: currentDodavatel.ico || '',
+          dic: currentDodavatel.dic || '',
+          registrace: currentDodavatel.registrace || '',
+          showVat: faktura.showVat !== false,
+          poznamka: faktura.poznamka,
+          defaultPolozky: faktura.polozky
+        };
+        updated = [newContact, ...prev];
+      }
+
+      localStorage.setItem('faktura_contacts_list', JSON.stringify(updated));
+      return updated;
+    });
+
+    setAlertMsg({ 
+      type: 'success', 
+      text: `Položky (${faktura.polozky.length}), režim DPH (${faktura.showVat !== false ? 'Plátce' : 'Neplátce'}) a poznámka byly uloženy k profilu dodavatele "${currentDodavatel.jmeno}".` 
+    });
+  };
+
+  // Delete a specific bank account from entrepreneur contact
+  const deleteBankAccountFromEntrepreneur = (contactId: string, bankId: string) => {
+    setContacts(prev => {
+      const updated = prev.map(c => {
+        if (c.id === contactId && c.bankAccounts) {
+          return {
+            ...c,
+            bankAccounts: c.bankAccounts.filter(b => b.id !== bankId)
+          };
+        }
+        return c;
+      });
+      localStorage.setItem('faktura_contacts_list', JSON.stringify(updated));
+      return updated;
+    });
+    setAlertMsg({ type: 'success', text: 'Bankovní účet byl odebrán z profilu dodavatele.' });
   };
 
   // Run official ARES register search for quick business detail discovery
@@ -550,43 +915,64 @@ export default function App() {
 
   // Reset/draft utilities
   const handleResetToDefault = () => {
-    if (window.confirm('Opravdu si přejete obnovit výchozí ukázková data? Vaše neuložené změny budou přepsány.')) {
-      setFaktura(getDefaultInvoice());
-      setSignatureDataUrl(null);
-      setAlertMsg({ type: 'success', text: 'Obnovena výchozí ukázková faktura.' });
-    }
+    setConfirmModal({
+      isOpen: true,
+      title: 'Obnovit výchozí ukázková data',
+      message: 'Opravdu si přejete obnovit výchozí ukázková data? Vaše neuložené změny ve formuláři budou přepsány.',
+      confirmLabel: 'Obnovit výchozí data',
+      confirmVariant: 'warning',
+      onConfirm: () => {
+        setFaktura(getDefaultInvoice());
+        setSignatureDataUrl(null);
+        setAlertMsg({ type: 'success', text: 'Obnovena výchozí ukázková faktura.' });
+      }
+    });
   };
 
   const handleClearAll = () => {
-    if (window.confirm('Opravdu si přejete vymazat celý formulář faktury?')) {
-      setFaktura({
-        cisloFaktury: '2026' + String(Date.now()).slice(-4),
-        dodavatel: { jmeno: '', ulice: '', mesto: '', ico: '', dic: '', registrace: '' },
-        odberatel: { jmeno: '', ulice: '', mesto: '', ico: '', dic: '' },
-        payment: { cisloUctu: '', iban: '', swift: '', variabilniSymbol: '', konstantniSymbol: '', specifickySymbol: '', mena: 'CZK' },
-        terminy: {
-          datumVystaveni: new Date().toISOString().split('T')[0],
-          datumZdanitelnehoPlneni: new Date().toISOString().split('T')[0],
-          datumSplatnosti: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-        },
-        polozky: [
-          { id: '1', popis: 'Položka faktury', pocet: 1, jednotka: 'hod', cenaZaJednotku: 0, sazbaDph: 21 }
-        ],
-        poznamka: ''
-      });
-      setSignatureDataUrl(null);
-      setAlertMsg({ type: 'success', text: 'Formulář byl kompletně vymazán.' });
-    }
+    setConfirmModal({
+      isOpen: true,
+      title: 'Vymazat celý formulář',
+      message: 'Opravdu si přejete vymazat celý formulář faktury? Všechny neuložené údaje ve formuláři budou smazány.',
+      confirmLabel: 'Vymazat formulář',
+      confirmVariant: 'danger',
+      onConfirm: () => {
+        setFaktura({
+          cisloFaktury: '2026' + String(Date.now()).slice(-4),
+          dodavatel: { jmeno: '', ulice: '', mesto: '', ico: '', dic: '', registrace: '' },
+          odberatel: { jmeno: '', ulice: '', mesto: '', ico: '', dic: '' },
+          payment: { cisloUctu: '', iban: '', swift: '', variabilniSymbol: '', konstantniSymbol: '', specifickySymbol: '', mena: 'CZK' },
+          terminy: {
+            datumVystaveni: new Date().toISOString().split('T')[0],
+            datumZdanitelnehoPlneni: new Date().toISOString().split('T')[0],
+            datumSplatnosti: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
+          },
+          polozky: [
+            { id: '1', popis: 'Položka faktury', pocet: 1, jednotka: 'hod', cenaZaJednotku: 0, sazbaDph: 21 }
+          ],
+          poznamka: '',
+          showVat: true
+        });
+        setSignatureDataUrl(null);
+        setAlertMsg({ type: 'success', text: 'Formulář byl kompletně vymazán.' });
+      }
+    });
   };
 
   // Store profile to local storage as future default
   const handleSaveProfile = () => {
     const profileToStore = {
       dodavatel: faktura.dodavatel,
-      payment: faktura.payment
+      payment: faktura.payment,
+      defaultPolozky: faktura.polozky,
+      showVat: faktura.showVat !== false,
+      poznamka: faktura.poznamka
     };
     localStorage.setItem('faktura_default_profile', JSON.stringify(profileToStore));
-    setAlertMsg({ type: 'success', text: 'Váš dodavatelský profil a bankovní údaje byly uloženy pro příští návštěvy.' });
+    if (faktura.dodavatel.jmeno) {
+      saveContact('dodavatel', faktura.dodavatel);
+    }
+    setAlertMsg({ type: 'success', text: 'Váš dodavatelský profil, položky, DPH režim a bankovní údaje byly uloženy pro příští návštěvy.' });
   };
 
   // Canvas drawing event handlers for interactive signature pad
@@ -1266,40 +1652,72 @@ export default function App() {
                     </div>
                     
                     {contacts.filter(c => c.type === 'dodavatel').length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-1">
-                        {contacts.filter(c => c.type === 'dodavatel').map(c => (
-                          <div key={c.id} className="inline-flex items-center gap-1.5 bg-white border border-slate-200 hover:border-blue-400 pl-2 pr-1 py-0.5 rounded-md text-[11px] text-slate-700 transition-all shadow-2xs">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setFaktura(prev => ({
-                                  ...prev,
-                                  dodavatel: {
-                                    jmeno: c.jmeno,
-                                    ulice: c.ulice,
-                                    mesto: c.mesto,
-                                    ico: c.ico,
-                                    dic: c.dic,
-                                    registrace: c.registrace || prev.dodavatel.registrace
-                                  }
-                                }));
-                                setAlertMsg({ type: 'success', text: `Údaje dodavatele "${c.jmeno}" byly načteny.` });
-                              }}
-                              className="font-semibold hover:text-blue-600 transition-colors text-left cursor-pointer"
-                              title="Načíst do formuláře"
-                            >
-                              {c.jmeno.slice(0, 22)}{c.jmeno.length > 22 ? '...' : ''} {c.ico ? `(${c.ico})` : ''}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => deleteContact(c.id)}
-                              className="text-slate-400 hover:text-rose-600 p-0.5 rounded transition-colors cursor-pointer"
-                              title="Smazat kontakt"
-                            >
-                              <X className="w-3 h-3" />
-                            </button>
-                          </div>
-                        ))}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-1">
+                        {contacts.filter(c => c.type === 'dodavatel').map(c => {
+                          const hasBanks = c.bankAccounts && c.bankAccounts.length > 0;
+                          const isNonVat = c.showVat === false;
+                          const itemsCount = c.defaultPolozky ? c.defaultPolozky.length : 0;
+
+                          return (
+                            <div key={c.id} className="bg-white border border-slate-200 hover:border-blue-400 p-2.5 rounded-lg text-xs text-slate-700 transition-all shadow-2xs flex flex-col justify-between gap-1.5">
+                              <div className="flex items-start justify-between gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => applyDodavatelContact(c)}
+                                  className="font-bold text-slate-800 hover:text-blue-600 transition-colors text-left cursor-pointer flex-1 line-clamp-1"
+                                  title="Načíst dodavatele i s položkami a nastavením DPH do formuláře"
+                                >
+                                  {c.jmeno} {c.ico ? <span className="text-slate-400 font-mono font-normal">({c.ico})</span> : ''}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteContact(c.id)}
+                                  className="text-slate-400 hover:text-rose-600 p-0.5 rounded transition-colors cursor-pointer shrink-0"
+                                  title="Smazat kontakt"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+
+                              {/* Badges for Step 4 defaults (DPH mode & Items) */}
+                              <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
+                                <span className={`px-1.5 py-0.2 rounded font-bold ${isNonVat ? 'bg-amber-50 text-amber-700 border border-amber-200' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'}`}>
+                                  {isNonVat ? 'Neplátce DPH' : 'Plátce DPH'}
+                                </span>
+                                {itemsCount > 0 && (
+                                  <span className="bg-slate-100 text-slate-600 px-1.5 py-0.2 rounded border border-slate-200 font-medium">
+                                    {itemsCount} {itemsCount === 1 ? 'položka' : itemsCount < 5 ? 'položky' : 'položek'}
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Bank accounts list under entrepreneur info */}
+                              {hasBanks ? (
+                                <div className="mt-0.5 pt-1 border-t border-slate-100 flex flex-wrap gap-1 items-center">
+                                  <span className="text-[10px] font-medium text-slate-500 flex items-center gap-0.5">
+                                    <CreditCard className="w-3 h-3 text-blue-600" />
+                                    <span>{c.bankAccounts!.length === 1 ? 'Účet:' : 'Účty:'}</span>
+                                  </span>
+                                  {c.bankAccounts!.map(b => (
+                                    <button
+                                      type="button"
+                                      key={b.id} 
+                                      className="text-[10px] font-mono bg-blue-50/80 text-blue-800 border border-blue-200/80 px-1.5 py-0.2 rounded font-semibold cursor-pointer hover:bg-blue-100 transition-colors"
+                                      onClick={() => applyDodavatelContact(c, b)}
+                                      title={`Načíst profil dodavatele s účtem ${b.cisloUctu}`}
+                                    >
+                                      {b.cisloUctu}
+                                    </button>
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-slate-400 italic">
+                                  Bez uloženého účtu (přidejte v 3. kroku)
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     ) : (
                       <p className="text-[10px] text-slate-500 italic">Zatím nemáte v adresáři žádné dodavatele. Vyplňte formulář a klikněte na "Uložit aktuální" pro rychlé načtení příště.</p>
@@ -1625,6 +2043,147 @@ export default function App() {
                     </p>
                   </div>
 
+                  {/* SECTION: Stored Bank Accounts for Active Entrepreneur */}
+                  {(() => {
+                    const activeDodavatelName = faktura.dodavatel.jmeno;
+                    const activeDodavatelIco = faktura.dodavatel.ico;
+                    const matchedContact = contacts.find(c => 
+                      c.type === 'dodavatel' && (
+                        (c.ico && activeDodavatelIco && c.ico === activeDodavatelIco) ||
+                        (activeDodavatelName && c.jmeno.toLowerCase().trim() === activeDodavatelName.toLowerCase().trim())
+                      )
+                    );
+                    const savedAccounts = matchedContact?.bankAccounts || [];
+
+                    return (
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3 shadow-2xs">
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-slate-200 pb-2">
+                          <div className="flex items-center gap-2">
+                            <div className="p-1.5 bg-blue-100 text-blue-700 rounded-lg">
+                              <CreditCard className="w-4 h-4" />
+                            </div>
+                            <div>
+                              <h3 className="text-xs font-bold text-slate-900">
+                                Uložené bankovní účty dodavatele
+                              </h3>
+                              <p className="text-[10px] text-slate-500">
+                                {activeDodavatelName ? (
+                                  <span>Profil: <strong>{activeDodavatelName}</strong></span>
+                                ) : (
+                                  <span className="text-amber-600 font-medium">Vyplňte nejprve dodavatele v 1. kroku</span>
+                                )}
+                              </p>
+                            </div>
+                          </div>
+
+                          {savedAccounts.length > 0 && (
+                            <span className="text-[10px] bg-blue-100 text-blue-800 font-bold px-2.5 py-0.5 rounded-full self-start sm:self-center">
+                              {savedAccounts.length} {savedAccounts.length === 1 ? 'uložený účet' : savedAccounts.length < 5 ? 'uložené účty' : 'uložených účtů'}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Options list if accounts exist */}
+                        {savedAccounts.length > 0 ? (
+                          <div className="space-y-2">
+                            <p className="text-[11px] font-medium text-slate-600">
+                              {savedAccounts.length === 1 
+                                ? 'Načtený nebo dostupný bankovní účet dodavatele:' 
+                                : 'Vyberte požadovaný bankovní účet pro tuto fakturu:'
+                              }
+                            </p>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              {savedAccounts.map(b => {
+                                const isCurrent = faktura.payment.cisloUctu === b.cisloUctu;
+                                return (
+                                  <div 
+                                    key={b.id}
+                                    className={`p-2.5 rounded-lg border transition-all text-left flex flex-col justify-between gap-2 relative ${
+                                      isCurrent 
+                                        ? 'bg-blue-50/90 border-blue-400 ring-1 ring-blue-400 shadow-2xs' 
+                                        : 'bg-white border-slate-200 hover:border-slate-300'
+                                    }`}
+                                  >
+                                    <div>
+                                      <div className="flex items-center justify-between gap-1 mb-1">
+                                        <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                                          <span>{b.label || 'Bankovní účet'}</span>
+                                          {isCurrent && (
+                                            <span className="text-[9px] bg-blue-600 text-white font-black uppercase px-1.5 py-0.2 rounded-full flex items-center gap-0.5">
+                                              <Check className="w-2.5 h-2.5" /> Aktivní
+                                            </span>
+                                          )}
+                                        </span>
+                                        {matchedContact && (
+                                          <button
+                                            type="button"
+                                            onClick={() => deleteBankAccountFromEntrepreneur(matchedContact.id, b.id)}
+                                            className="text-slate-400 hover:text-rose-600 p-1 rounded transition-colors cursor-pointer"
+                                            title="Smazat účet z profilu dodavatele"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                      </div>
+                                      <div className="text-xs font-mono font-bold text-slate-900">
+                                        {b.cisloUctu}
+                                      </div>
+                                      {b.iban && (
+                                        <div className="text-[10px] font-mono text-slate-500 truncate">
+                                          IBAN: {b.iban}
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        applyBankAccountToForm(b);
+                                        setAlertMsg({ type: 'success', text: `Načten bankovní účet ${b.cisloUctu}.` });
+                                      }}
+                                      className={`text-[11px] font-bold py-1 px-2.5 rounded-md transition-colors cursor-pointer text-center ${
+                                        isCurrent
+                                          ? 'bg-blue-600 text-white hover:bg-blue-700'
+                                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200'
+                                      }`}
+                                    >
+                                      {isCurrent ? 'Aktivní účet' : 'Použít tento účet'}
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-slate-500 italic">
+                            Pro tohoto dodavatele zatím nemáte uložený žádný bankovní účet. Zadejte údaje níže a klikněte na "Uložit účet k dodavateli".
+                          </p>
+                        )}
+
+                        {/* Box to Save Current Bank Account to Entrepreneur */}
+                        <div className="pt-2 border-t border-slate-200/70 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                          <input
+                            type="text"
+                            value={bankAccountLabelInput}
+                            onChange={e => setBankAccountLabelInput(e.target.value)}
+                            placeholder="Pojmenování účtu (např. Hlavní CZK, Fio banka...)"
+                            className="px-2.5 py-1.5 text-xs border border-slate-200 bg-white rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-600 flex-1"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => saveBankAccountToEntrepreneur(bankAccountLabelInput)}
+                            className="text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 px-3 py-1.5 rounded-lg flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 shadow-2xs"
+                            title="Uložit tento bankovní účet k profilu aktuálního dodavatele"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            <span>Uložit účet k dodavateli</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Bank Account Generator Box */}
                   <div className="p-3.5 bg-blue-50/50 rounded-lg border border-blue-100 space-y-3 animate-fade-in">
                     <h3 className="text-xs font-bold text-blue-800 flex items-center gap-1">
@@ -1755,6 +2314,37 @@ export default function App() {
               {activeTab === 'polozky' && (
                 <div className="space-y-5" id="form-polozky-pane">
                   
+                  {/* Save Step 4 values to active entrepreneur profile banner */}
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-2xs">
+                    <div className="flex items-center gap-2">
+                      <div className="p-1.5 bg-blue-100 text-blue-700 rounded-lg">
+                        <Bookmark className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="text-xs font-bold text-slate-900">
+                          Uložit nastavení položek & DPH k dodavateli
+                        </h3>
+                        <p className="text-[10px] text-slate-500">
+                          {faktura.dodavatel.jmeno ? (
+                            <span>Profil: <strong>{faktura.dodavatel.jmeno}</strong> ({faktura.showVat !== false ? 'Plátce DPH' : 'Neplátce DPH'}, {faktura.polozky.length} položek)</span>
+                          ) : (
+                            <span className="text-amber-600 font-medium">Nejprve vyplňte název dodavatele v 1. kroku</span>
+                          )}
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={saveStep4ToEntrepreneur}
+                      className="text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 px-3 py-1.5 rounded-lg flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 shadow-2xs"
+                      title="Uložit tento DPH režim, položky a poznámku k profilu dodavatele"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>Uložit k profilu dodavatele</span>
+                    </button>
+                  </div>
+
                   {/* VAT (DPH) Toggle Setting */}
                   <div className="bg-blue-50/40 border border-blue-100/60 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 shadow-2xs">
                     <div>
@@ -2606,6 +3196,84 @@ export default function App() {
           }
         }
       `}</style>
+
+      {/* Custom Confirmation Modal */}
+      <AnimatePresence>
+        {confirmModal && confirmModal.isOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs no-print"
+            onClick={() => setConfirmModal(null)}
+          >
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0, y: 10 }}
+              animate={{ scale: 1, opacity: 1, y: 0 }}
+              exit={{ scale: 0.95, opacity: 0, y: 10 }}
+              transition={{ type: 'spring', duration: 0.2 }}
+              className="bg-white rounded-2xl shadow-xl border border-slate-100 max-w-md w-full p-6 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className={`p-2.5 rounded-xl ${
+                    confirmModal.confirmVariant === 'danger' 
+                      ? 'bg-rose-100 text-rose-600' 
+                      : confirmModal.confirmVariant === 'warning'
+                      ? 'bg-amber-100 text-amber-700'
+                      : 'bg-blue-100 text-blue-600'
+                  }`}>
+                    <AlertTriangle className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">
+                      {confirmModal.title}
+                    </h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setConfirmModal(null)}
+                  className="text-slate-400 hover:text-slate-600 p-1 rounded-lg transition-colors cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {confirmModal.message}
+              </p>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setConfirmModal(null)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                >
+                  Zrušit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    confirmModal.onConfirm();
+                    setConfirmModal(null);
+                  }}
+                  className={`px-4 py-2 text-xs font-bold text-white rounded-lg transition-colors cursor-pointer shadow-xs ${
+                    confirmModal.confirmVariant === 'danger'
+                      ? 'bg-rose-600 hover:bg-rose-700'
+                      : confirmModal.confirmVariant === 'warning'
+                      ? 'bg-amber-600 hover:bg-amber-700'
+                      : 'bg-blue-600 hover:bg-blue-700'
+                  }`}
+                >
+                  {confirmModal.confirmLabel || 'Potvrdit'}
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
     </div>
   );
